@@ -1,4 +1,5 @@
 use aigotchi::{
+    preferences::Preferences,
     sprites::{Sprites, PETS},
     Action::*,
     Area, Pet, Surface, ACTIONS, FRAMES, SIZE,
@@ -94,7 +95,7 @@ fn special_runs_once() {
     assert_eq!(p.frame(), 0);
 }
 #[test]
-fn checks_all_648_frames_and_right_facing_strips() {
+fn checks_all_864_frames_and_right_facing_strips() {
     let mut buf = vec![0; (SIZE * SIZE * 4) as usize];
     for pet in &PETS {
         let sprite = Sprites::load(pet).unwrap();
@@ -282,6 +283,222 @@ fn attention_overlays_preserve_transparency_and_animate_all_characters() {
                 &mut happy,
             );
             assert!(happy != buf);
+        }
+    }
+}
+
+#[test]
+fn sleep_threshold_and_waking_up_do_not_require_roaming() {
+    let mut p = Pet::new(SCREEN);
+    p.set_roaming(false);
+    p.observe(Some(299_999), 12);
+    assert_eq!(p.action, Idle);
+    p.observe(Some(300_000), 12);
+    assert_eq!(p.action, Sleep);
+    p.observe(None, 12);
+    simulate(&mut p, 600, &[]);
+    assert_eq!(p.action, Sleep);
+    p.observe(Some(120), 12);
+    assert_eq!(p.action, Wake);
+    simulate(&mut p, 55, &[]);
+    assert_eq!(p.action, Wake);
+    simulate(&mut p, 6, &[]);
+    assert_eq!(p.action, Idle);
+}
+
+#[test]
+fn manual_sleep_and_disabled_automatic_wake_ignore_other_apps() {
+    let mut p = Pet::new(SCREEN);
+    p.configure(
+        Preferences {
+            sleep: 0,
+            ..Default::default()
+        },
+        SCREEN,
+    );
+    p.observe(Some(3_600_000), 0);
+    assert_eq!(p.action, Idle);
+    p.sleep(true);
+    p.observe(Some(0), 0);
+    simulate(&mut p, 4000, &[]);
+    assert_eq!(p.action, Sleep);
+    p.wake();
+    simulate(&mut p, 61, &[]);
+    p.configure(
+        Preferences {
+            sleep: 1,
+            wake_on_input: false,
+            ..Default::default()
+        },
+        SCREEN,
+    );
+    p.observe(Some(60_000), 9);
+    p.observe(Some(0), 9);
+    assert_eq!(p.action, Sleep);
+    p.configure(
+        Preferences {
+            sleep: 0,
+            ..Default::default()
+        },
+        SCREEN,
+    );
+    assert_eq!(p.action, Wake);
+}
+
+#[test]
+fn sleeping_on_a_window_preserves_anchor_and_suspends_jumps() {
+    let mut p = falling();
+    p.observe(Some(900_000), 23);
+    p.sleep(true);
+    assert_eq!(p.action, Fall);
+    simulate(&mut p, 50, &[ledge(9, 150, 300)]);
+    assert_eq!(p.action, Sit);
+    p.sleep(true);
+    let window = ledge(9, 240, 310);
+    simulate(&mut p, 2000, &[window]);
+    assert_eq!(p.action, Sleep);
+    assert_eq!(p.pos(), (290, 190));
+    p.wake();
+    simulate(&mut p, 65, &[window]);
+    assert_eq!(p.action, Sit);
+    assert_eq!(p.pos(), (290, 210));
+    p.sleep(true);
+    simulate(&mut p, 1, &[]);
+    assert_eq!(p.action, Fall);
+    simulate(&mut p, 50, &[]);
+    assert_eq!(p.action, Idle);
+}
+
+#[test]
+fn night_mode_slows_activity_only_during_local_night() {
+    for (hour, enabled, expected) in [
+        (7, true, Idle),
+        (8, true, Walk),
+        (21, true, Walk),
+        (22, true, Idle),
+        (23, false, Walk),
+    ] {
+        let mut p = Pet::new(SCREEN);
+        p.configure(
+            Preferences {
+                quiet_night: enabled,
+                ..Default::default()
+            },
+            SCREEN,
+        );
+        p.observe(Some(0), hour);
+        simulate(&mut p, 315, &[]);
+        assert_eq!(p.action, expected, "hour {hour}");
+    }
+}
+
+#[test]
+fn settings_round_trip_and_keep_previous_versions_character_and_roam() {
+    let legacy = Preferences::load("Qwen", false, "");
+    assert_eq!(
+        legacy,
+        Preferences {
+            pet: 4,
+            roam: false,
+            ..Default::default()
+        }
+    );
+    let updated = Preferences {
+        scale: 3,
+        speed: 2,
+        activity: 0,
+        gravity: 2,
+        power: 0,
+        opacity: 4,
+        sleep: 6,
+        monitor: 1,
+        wake_on_input: false,
+        quiet_night: false,
+        hide_fullscreen: false,
+        sound: true,
+        ..legacy
+    };
+    assert_eq!(
+        Preferences::load("Qwen", false, &updated.serialize()),
+        updated
+    );
+    assert_eq!(
+        Preferences::load("unknown", true, "10,xx,3,7,-4,5,11,999,2,2,x,7"),
+        Preferences::default()
+    );
+}
+
+#[test]
+fn sleeping_pet_resizes_and_follows_monitor_choice() {
+    let mut p = Pet::new(SCREEN);
+    p.sleep(true);
+    let monitor = Area {
+        left: -1920,
+        top: -240,
+        right: 0,
+        bottom: 800,
+    };
+    for scale in 0..4 {
+        p.configure(
+            Preferences {
+                monitor: 1,
+                scale,
+                ..Default::default()
+            },
+            monitor,
+        );
+        p.observe(Some(0), 14);
+        p.tick(0.1, monitor, &[]);
+        assert_eq!(p.action, Sleep);
+        assert!(p.pos().0 >= monitor.left && p.pos().0 + p.side() <= 0);
+        assert_eq!(p.pos().1, 800 - 60 * (scale as i32 + 1));
+    }
+}
+
+#[test]
+fn stroke_to_wake_works_at_every_scale() {
+    use aigotchi::interaction::Attention;
+    use std::time::{Duration, Instant};
+    for scale in 0..4 {
+        let mut p = Pet::new(SCREEN);
+        p.configure(
+            Preferences {
+                scale,
+                ..Default::default()
+            },
+            SCREEN,
+        );
+        p.sleep(true);
+        let mut hand = Attention::default();
+        let start = Instant::now();
+        let (x, y) = p.pos();
+        let ratio = scale as i32 + 1;
+        for (i, k) in [20, 39, 20, 39].into_iter().enumerate() {
+            let at = start + Duration::from_millis(i as u64 * 40);
+            hand.stroke(at, &p, (x + k * ratio, y + 37 * ratio));
+            assert_eq!(hand.stroked(at), i == 3);
+        }
+    }
+}
+
+#[test]
+fn every_size_and_gravity_can_reach_a_ledge() {
+    for scale in 0..4 {
+        for gravity in 0..3 {
+            let mut p = Pet::new(SCREEN);
+            p.configure(
+                Preferences {
+                    scale,
+                    gravity,
+                    ..Default::default()
+                },
+                SCREEN,
+            );
+            let windows = [ledge(99, 580, 350)];
+            p.jump(SCREEN, &windows);
+            simulate(&mut p, 100, &windows);
+            assert_eq!(p.action, Sit);
+            assert_eq!(p.pos().1, 350 - 50 * (scale as i32 + 1));
         }
     }
 }

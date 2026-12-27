@@ -56,9 +56,9 @@ impl Attention {
     // Count deliberate direction changes over the upper part of the sprite.
     pub fn stroke(&mut self, at: Instant, pet: &Pet, point: Point) {
         let (x, y) = pet.pos();
-        let x = point.0 - x;
-        let y = point.1 - y;
-        if !matches!(pet.action, Action::Idle | Action::Sit)
+        let x = (point.0 - x) * SIZE / pet.side();
+        let y = (point.1 - y) * SIZE / pet.side();
+        if !matches!(pet.action, Action::Idle | Action::Sit | Action::Sleep)
             || !(8..SIZE - 8).contains(&x)
             || !(4..88).contains(&y)
         {
@@ -88,13 +88,16 @@ impl Attention {
             self.turns = 0;
         }
     }
+    pub fn stroked(&self, at: Instant) -> bool {
+        self.pet_at == Some(at)
+    }
     pub fn expression(&self, at: Instant, pet: &Pet, point: Point) -> Expression {
         if !matches!(pet.action, Action::Idle | Action::Sit) {
             return Expression::default();
         }
         let (x, y) = pet.pos();
-        let dx = point.0 - x - SIZE / 2;
-        let dy = point.1 - y - 54;
+        let dx = point.0 - x - pet.side() / 2;
+        let dy = point.1 - y - pet.side() * 27 / 64;
         let gaze = if dx.abs() < 480 && dy.abs() < 360 {
             Some(((dx / 24).clamp(-2, 2), (dy / 24).clamp(-1, 1)))
         } else {

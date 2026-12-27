@@ -5,11 +5,13 @@ pub struct Character {
     pub name: &'static str,
     atlas: &'static [u8],
     right: &'static [u8],
+    rest: &'static [u8],
 }
 macro_rules! character {
     ($name:literal) => {
         Character {
             name: $name,
+            rest: include_bytes!(concat!("../assets/", $name, "/rest.png")),
             atlas: include_bytes!(concat!("../assets/", $name, "/atlas.png")),
             right: include_bytes!(concat!("../assets/", $name, "/walk_right.png")),
         }
@@ -27,6 +29,7 @@ pub struct Sprites {
     name: &'static str,
     atlas: Vec<u8>,
     right: Vec<u8>,
+    rest: Vec<u8>,
 }
 fn decode(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
     let mut png = png::Decoder::new(Cursor::new(bytes))
@@ -57,10 +60,13 @@ impl Sprites {
             name: p.name,
             atlas: decode(p.atlas, 1920, 384)?,
             right: decode(p.right, 640, 64)?,
+            rest: decode(p.rest, 1536, 128)?,
         })
     }
     pub fn render(&self, action: Action, index: usize, right: bool, dst: &mut [u8]) {
-        let (source, width, row) = if action == Action::Walk && right {
+        let (source, width, row) = if matches!(action, Action::Sleep | Action::Wake) {
+            (&self.rest, 1536, usize::from(action == Action::Wake))
+        } else if action == Action::Walk && right {
             (&self.right, 640, 0)
         } else {
             (&self.atlas, 1920, action as usize)

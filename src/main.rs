@@ -3,7 +3,11 @@
 #[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
+mod panel;
+#[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod shell;
 
 #[cfg(windows)]
 fn main() {

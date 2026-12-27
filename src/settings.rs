@@ -85,7 +85,8 @@ pub fn toggle_startup() -> io::Result<()> {
         set_value(RUN, APP, command(&env::current_exe()?)?)
     }
 }
-pub fn load() -> (usize, bool) {
+use aigotchi::preferences::Preferences;
+pub fn load() -> Preferences {
     let get = |name| {
         string_value(PREFS, name)
             .ok()
@@ -93,25 +94,27 @@ pub fn load() -> (usize, bool) {
             .map(|v| String::from_utf16_lossy(&v))
     };
     let name = get(w!("Pet")).unwrap_or_default();
-    let index = aigotchi::sprites::PETS
-        .iter()
-        .position(|p| p.name == name)
-        .unwrap_or(0);
-    (index, get(w!("Roam")).as_deref() != Some("0"))
+    Preferences::load(
+        &name,
+        get(w!("Roam")).as_deref() != Some("0"),
+        &get(w!("OptionsV1")).unwrap_or_default(),
+    )
 }
-pub fn save(selected: usize, roam: bool) -> io::Result<()> {
+pub fn save(p: Preferences) -> io::Result<()> {
     set_value(
         PREFS,
         w!("Pet"),
-        aigotchi::sprites::PETS[selected]
-            .name
-            .encode_utf16()
-            .collect(),
+        aigotchi::sprites::PETS[p.pet].name.encode_utf16().collect(),
     )?;
     set_value(
         PREFS,
         w!("Roam"),
-        vec![u16::from(if roam { b'1' } else { b'0' })],
+        vec![u16::from(if p.roam { b'1' } else { b'0' })],
+    )?;
+    set_value(
+        PREFS,
+        w!("OptionsV1"),
+        p.serialize().encode_utf16().collect(),
     )
 }
 #[cfg(test)]

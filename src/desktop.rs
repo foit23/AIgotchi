@@ -1,4 +1,4 @@
-use crate::settings;
+use crate::{panel, settings, shell};
 use aigotchi::{
     interaction::{Attention, Expression, Throw},
     sprites::{Sprites, PETS},
@@ -41,9 +41,12 @@ struct Canvas {
     bitmap: HBITMAP,
     original: HGDIOBJ,
     bits: *mut u8,
+    side: i32,
+    pixels: Vec<u8>,
+    alpha: u8,
 }
 impl Canvas {
-    fn create() -> Result<Self, String> {
+    fn create(side: i32) -> Result<Self, String> {
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             if dc.is_null() {
@@ -51,8 +54,8 @@ impl Canvas {
             }
             let mut info: BITMAPINFO = zeroed();
             info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            info.bmiHeader.biWidth = SIDE;
-            info.bmiHeader.biHeight = -SIDE;
+            info.bmiHeader.biWidth = side;
+            info.bmiHeader.biHeight = -side;
             info.bmiHeader.biPlanes = 1;
             info.bmiHeader.biBitCount = 32;
             let mut bits = null_mut();
@@ -74,6 +77,9 @@ impl Canvas {
                 bitmap,
                 original,
                 bits: bits.cast(),
+                side,
+                pixels: vec![0; (SIDE * SIDE * 4) as usize],
+                alpha: 255,
             })
         }
     }
@@ -85,23 +91,36 @@ impl Canvas {
         expression: Expression,
     ) -> Result<(), String> {
         unsafe {
-            // A top-down 32-bit DIB has exactly SIDE * 4 bytes in each scanline.
+            // Keep the sprite and eye overlays on their native grid, then replicate whole pixels.
+            let side = self.side;
+            sprites.render(pet.action, pet.frame(), pet.right, &mut self.pixels);
+            sprites.expression(pet.action, expression, &mut self.pixels);
             GdiFlush();
-            let buffer = std::slice::from_raw_parts_mut(self.bits, (SIDE * SIDE * 4) as usize);
-            sprites.render(pet.action, pet.frame(), pet.right, buffer);
-            sprites.expression(pet.action, expression, buffer);
+            let buffer = std::slice::from_raw_parts_mut(self.bits, (side * side * 4) as usize);
+            if side == SIDE {
+                buffer.copy_from_slice(&self.pixels)
+            } else {
+                let scale = side as usize / 64;
+                for (y, line) in buffer.chunks_exact_mut(side as usize * 4).enumerate() {
+                    let row = (y / scale) * 2 * SIDE as usize;
+                    for (x, pixel) in line.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let start = (row + x / scale * 2) * 4;
+                        pixel.copy_from_slice(&self.pixels[start..start + 4]);
+                    }
+                }
+            }
             let (x, y) = pet.pos();
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: self.alpha,
                 AlphaFormat: AC_SRC_ALPHA as u8,
             };
             if UpdateLayeredWindow(
                 hwnd,
                 null_mut(),
                 &POINT { x, y },
-                &SIZE { cx: SIDE, cy: SIDE },
+                &SIZE { cx: side, cy: side },
                 self.dc,
                 &POINT { x: 0, y: 0 },
                 0,
@@ -201,17 +220,68 @@ unsafe extern "system" fn collect(hwnd: HWND, param: LPARAM) -> BOOL {
     1
 }
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == shell::TRAY {
+        match lp as u32 {
+            WM_LBUTTONUP => {
+                PostMessageW(hwnd, shell::OPEN, 0, 0);
+            }
+            WM_RBUTTONUP => {
+                PostMessageW(hwnd, shell::MENU, 0, 0);
+            }
+            _ => {}
+        }
+        return 0;
+    }
+    if msg != 0 && msg == shell::taskbar_created() {
+        PostMessageW(hwnd, shell::RESTORE, 0, 0);
+        return 0;
+    }
     if msg == WM_DESTROY {
         PostQuitMessage(0);
         return 0;
     }
     DefWindowProcW(hwnd, msg, wp, lp)
 }
-unsafe fn popup(hwnd: HWND, selected: usize, roam: bool) -> i32 {
+unsafe fn popup(
+    hwnd: HWND,
+    selected: usize,
+    roam: bool,
+    action: Action,
+    hidden: bool,
+    tray: bool,
+) -> i32 {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return 0;
     }
+    AppendMenuW(menu, MF_STRING, 16, w!("Настройки…"));
+    AppendMenuW(
+        menu,
+        if matches!(action, Action::Fall | Action::Wake) {
+            MF_GRAYED
+        } else {
+            MF_STRING
+        },
+        17,
+        if action == Action::Sleep {
+            w!("Разбудить")
+        } else {
+            w!("Уложить спать")
+        },
+    );
+    if tray {
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            18,
+            if hidden {
+                w!("Показать питомца")
+            } else {
+                w!("Скрыть питомца")
+            },
+        );
+    }
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
     for (i, p) in PETS.iter().enumerate() {
         let flags = if selected == i { MF_CHECKED } else { MF_STRING };
         AppendMenuW(menu, flags, i + 1, wide(p.name).as_ptr());
@@ -238,6 +308,7 @@ unsafe fn popup(hwnd: HWND, selected: usize, roam: bool) -> i32 {
     SetForegroundWindow(hwnd);
     let result = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, null());
     DestroyMenu(menu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     result
 }
 
@@ -273,12 +344,21 @@ pub fn run() -> Result<(), String> {
         if hwnd.is_null() {
             return Err(last_error());
         }
-        let mut canvas = Canvas::create()?;
-        let (mut selected, roam) = settings::load();
-        let mut sprites = Sprites::load(&PETS[selected])?;
-        let mut work = work_area()?;
+        let mut prefs = settings::load();
+        let mut sprites = Sprites::load(&PETS[prefs.pet])?;
+        let mut tray = shell::Tray::new(hwnd, &sprites);
+        let mut screens = shell::displays();
+        let mut work = screens
+            .get(prefs.monitor)
+            .map(|d| d.work)
+            .unwrap_or(work_area()?);
         let mut pet = Pet::new(work);
-        pet.set_roaming(roam);
+        pet.configure(prefs, work);
+        let mut canvas = Canvas::create(pet.side())?;
+        canvas.alpha = prefs.alpha();
+        let mut hidden = false;
+        let mut fullscreen = false;
+        let mut visible = true;
         let mut motion = Throw::default();
         let mut attention = Attention::default();
         let mut expression = Expression::default();
@@ -307,11 +387,20 @@ pub fn run() -> Result<(), String> {
                 pet.pos(),
                 pet.action,
                 pet.frame(),
-                selected,
+                prefs,
                 pet.right,
                 expression,
             );
             match msg.message {
+                shell::RESTORE => {
+                    tray.add();
+                    if !tray.available {
+                        hidden = false
+                    }
+                }
+                WM_LBUTTONDOWN if pet.action == Action::Sleep => {
+                    pet.wake();
+                }
                 WM_LBUTTONDOWN => {
                     SetCapture(hwnd);
                     let point = cursor();
@@ -326,7 +415,10 @@ pub fn run() -> Result<(), String> {
                         motion.sample(now, point);
                         pet.drag(point, work)
                     } else {
-                        attention.stroke(now, &pet, point)
+                        attention.stroke(now, &pet, point);
+                        if attention.stroked(now) {
+                            pet.wake()
+                        }
                     }
                 }
                 WM_LBUTTONUP if pet.action == Action::Drag => {
@@ -336,34 +428,86 @@ pub fn run() -> Result<(), String> {
                     ReleaseCapture();
                     pet.toss(velocity)
                 }
-                WM_RBUTTONUP if pet.action != Action::Drag => {
-                    let command = popup(hwnd, selected, pet.roaming());
+                WM_RBUTTONUP | shell::OPEN | shell::MENU if pet.action != Action::Drag => {
+                    let command = if msg.message == shell::OPEN {
+                        16
+                    } else {
+                        popup(
+                            hwnd,
+                            prefs.pet,
+                            pet.roaming(),
+                            pet.action,
+                            hidden,
+                            tray.available,
+                        )
+                    };
+                    let previous = prefs;
                     match command {
-                        n @ 1..=6 => {
-                            selected = n as usize - 1;
-                            sprites = Sprites::load(&PETS[selected])?
-                        }
+                        1..=6 => prefs.pet = command as usize - 1,
                         10 => pet.special(work),
                         11 => pet.ground(work),
+                        12 => {
+                            DestroyWindow(hwnd);
+                            break;
+                        }
                         13 => {
                             scene.refresh();
                             pet.jump(work, &scene.windows)
                         }
-                        14 => pet.set_roaming(!pet.roaming()),
+                        14 => prefs.roam = !prefs.roam,
                         15 => {
                             if let Err(e) = settings::toggle_startup() {
                                 error(&format!("Не удалось изменить автозапуск. {e}"))
                             }
                         }
-                        12 => {
-                            DestroyWindow(hwnd);
-                            break;
+                        16 => {
+                            screens = shell::displays();
+                            let startup = settings::startup().ok();
+                            match panel::show(hwnd, prefs, &screens, startup) {
+                                Ok(Some((next, start))) => {
+                                    if start != startup {
+                                        if let Err(e) = settings::toggle_startup() {
+                                            error(&format!("Не удалось изменить автозапуск. {e}"))
+                                        }
+                                    }
+                                    prefs = next;
+                                }
+                                Err(e) => error(&e),
+                                _ => {}
+                            }
                         }
+                        17 => {
+                            if pet.action == Action::Sleep {
+                                pet.wake()
+                            } else {
+                                pet.sleep(true)
+                            }
+                        }
+                        18 => hidden = !hidden,
                         _ => {}
                     }
-                    if matches!(command, 1..=6 | 14) {
-                        if let Err(e) = settings::save(selected, pet.roaming()) {
+                    if matches!(command, 10 | 11 | 13 | 17) {
+                        hidden = false
+                    }
+                    if previous != prefs {
+                        if previous.pet != prefs.pet {
+                            sprites = Sprites::load(&PETS[prefs.pet])?;
+                            tray.update(&sprites);
+                        }
+                        work = screens
+                            .get(prefs.monitor)
+                            .map(|m| m.work)
+                            .unwrap_or(work_area()?);
+                        pet.configure(prefs, work);
+                        if pet.side() != canvas.side {
+                            canvas = Canvas::create(pet.side())?
+                        }
+                        canvas.alpha = prefs.alpha();
+                        if let Err(e) = settings::save(prefs) {
                             error(&format!("Не удалось сохранить настройки. {e}"))
+                        }
+                        if !prefs.hide_fullscreen {
+                            fullscreen = false
                         }
                     }
                     attention = Attention::default();
@@ -374,7 +518,19 @@ pub fn run() -> Result<(), String> {
                     let dt = now.duration_since(last).as_secs_f64().min(0.15);
                     last = now;
                     if checked.elapsed().as_millis() >= 500 {
-                        work = work_area()?;
+                        screens = shell::displays();
+                        if let Some(display) =
+                            screens.get(prefs.monitor).or_else(|| screens.first())
+                        {
+                            work = display.work;
+                            fullscreen =
+                                prefs.hide_fullscreen && shell::fullscreen(hwnd, display.screen)
+                        } else {
+                            work = work_area()?;
+                            fullscreen = false
+                        }
+                        let (idle, hour) = shell::activity();
+                        pet.observe(idle, hour);
                         checked = now
                     }
                     if pet.action == Action::Drag && GetCapture() != hwnd {
@@ -393,6 +549,15 @@ pub fn run() -> Result<(), String> {
                     continue;
                 }
             }
+            if before.1 == Action::Sleep && pet.action == Action::Wake && prefs.sound {
+                shell::chime()
+            }
+            let show = !(hidden || fullscreen);
+            let restored = !visible && show;
+            if visible != show {
+                visible = show;
+                ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
             let delay = match pet.action {
                 Action::Walk | Action::Fall => 16,
                 Action::Sit => 50,
@@ -407,15 +572,17 @@ pub fn run() -> Result<(), String> {
                 }
             }
             expression = attention.expression(Instant::now(), &pet, cursor());
-            if before
-                != (
-                    pet.pos(),
-                    pet.action,
-                    pet.frame(),
-                    selected,
-                    pet.right,
-                    expression,
-                )
+            if visible
+                && (restored
+                    || before
+                        != (
+                            pet.pos(),
+                            pet.action,
+                            pet.frame(),
+                            prefs,
+                            pet.right,
+                            expression,
+                        ))
             {
                 canvas.draw(hwnd, &pet, &sprites, expression)?
             }
@@ -446,8 +613,9 @@ mod tests {
                 null(),
             );
             assert!(!hwnd.is_null(), "{}", last_error());
-            let mut canvas = Canvas::create().unwrap();
-            let pet = Pet::new(work_area().unwrap());
+            let work = work_area().unwrap();
+            let mut pet = Pet::new(work);
+            let mut canvas = Canvas::create(SIDE).unwrap();
             let expression = Expression {
                 gaze: Some((2, 0)),
                 heart: Some(3),
@@ -457,9 +625,26 @@ mod tests {
                     .draw(hwnd, &pet, &Sprites::load(character).unwrap(), expression)
                     .unwrap()
             }
-            let mut bounds = zeroed();
-            assert_ne!(GetWindowRect(hwnd, &mut bounds), 0);
-            assert_eq!((bounds.left, bounds.top), pet.pos());
+            let sprite = Sprites::load(&PETS[0]).unwrap();
+            pet.sleep(true);
+            for scale in 0..4 {
+                let prefs = aigotchi::preferences::Preferences {
+                    scale,
+                    opacity: scale + 1,
+                    ..Default::default()
+                };
+                pet.configure(prefs, work);
+                let mut canvas = Canvas::create(pet.side()).unwrap();
+                canvas.alpha = prefs.alpha();
+                canvas
+                    .draw(hwnd, &pet, &sprite, Expression::default())
+                    .unwrap();
+                let mut bounds = zeroed();
+                assert_ne!(GetWindowRect(hwnd, &mut bounds), 0);
+                assert_eq!((bounds.left, bounds.top), pet.pos());
+                assert_eq!(bounds.right - bounds.left, pet.side());
+                assert_eq!(bounds.bottom - bounds.top, pet.side());
+            }
             DestroyWindow(hwnd);
         }
     }
