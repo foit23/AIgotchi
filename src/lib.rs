@@ -1,4 +1,6 @@
 //! Shared simulation and pixel conversion. No OS calls are required for tests.
+mod flight;
+pub mod interaction;
 pub mod sprites;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,15 +35,26 @@ pub struct Surface {
     pub bounds: Area,
 }
 
+#[derive(Clone, Copy)]
+struct Perch {
+    id: usize,
+    offset: i32,
+}
+
 pub struct Pet {
     pub x: f64,
     pub y: f64,
     pub action: Action,
     pub right: bool,
     age: f64,
-    vy: f64,
-    seat: Option<(usize, i32)>,
+    flight: flight::Flight,
+    seat: Option<Perch>,
     grab: (i32, i32),
+    perched_for: f64,
+    next_trick: f64,
+    roaming: bool,
+    hops: u32,
+    walks: u32,
 }
 
 impl Pet {
@@ -52,9 +65,14 @@ impl Pet {
             action: Idle,
             right: false,
             age: 0.,
-            vy: 0.,
+            flight: Default::default(),
             seat: None,
             grab: (0, 0),
+            perched_for: 0.,
+            next_trick: 5.,
+            roaming: true,
+            hops: 0,
+            walks: 0,
         };
         p.ground(area);
         p
@@ -62,8 +80,7 @@ impl Pet {
     fn enter(&mut self, action: Action) {
         self.action = action;
         self.age = 0.;
-        self.vy = 0.;
-        if action != Sit {
+        if !matches!(action, Sit | Special) {
             self.seat = None
         }
     }
@@ -72,6 +89,22 @@ impl Pet {
     }
     pub fn pos(&self) -> (i32, i32) {
         (self.x.round() as i32, self.y.round() as i32)
+    }
+    pub fn roaming(&self) -> bool {
+        self.roaming
+    }
+    pub fn set_roaming(&mut self, on: bool) {
+        self.roaming = on;
+        self.perched_for = 0.;
+        self.next_trick = 5.;
+        if !on && self.action == Walk {
+            self.enter(Idle)
+        }
+    }
+    pub fn needs_windows(&self) -> bool {
+        self.seat.is_some()
+            || self.action == Fall
+            || (self.roaming && self.action == Idle && self.age >= 5.75)
     }
     fn constrain(&mut self, a: Area) {
         self.x = self
@@ -82,15 +115,25 @@ impl Pet {
             .clamp(a.top as f64, (a.bottom - FEET).max(a.top) as f64)
     }
     pub fn ground(&mut self, a: Area) {
+        self.hops = 0;
         self.enter(Idle);
         self.y = (a.bottom - FEET) as f64;
         self.constrain(a)
     }
     pub fn special(&mut self, a: Area) {
-        self.ground(a);
-        self.enter(Special)
+        if self.seat.is_some() {
+            if self.action == Sit {
+                self.y -= (FEET - SEAT) as f64;
+                self.constrain(a)
+            }
+        } else {
+            self.ground(a)
+        }
+        self.enter(Special);
+        self.next_trick = self.perched_for + 15.;
     }
     pub fn grab(&mut self, mouse: (i32, i32)) {
+        self.hops = 0;
         let (x, y) = self.pos();
         self.grab = (mouse.0 - x, mouse.1 - y);
         self.enter(Drag)
@@ -103,73 +146,67 @@ impl Pet {
         }
     }
     pub fn release(&mut self) {
+        self.toss((0., 0.))
+    }
+    pub fn toss(&mut self, v: (f64, f64)) {
         if self.action == Drag {
-            self.enter(Fall)
+            self.launch(v, flight::Goal::Any)
         }
     }
-
-    // Surfaces arrive front to back. Ignore a ledge hidden under another window.
-    fn visible(windows: &[Surface], index: usize, x: i32) -> bool {
-        let b = windows[index].bounds;
-        x >= b.left
-            && x < b.right
-            && !windows[..index].iter().any(|w| {
-                let r = w.bounds;
-                x >= r.left && x < r.right && b.top >= r.top && b.top < r.bottom
-            })
+    fn follow(&mut self, a: Area, windows: &[Surface], perch: Perch) -> bool {
+        let Some((i, w)) = windows.iter().enumerate().find(|(_, w)| w.id == perch.id) else {
+            return false;
+        };
+        let center = w.bounds.left + perch.offset;
+        let edge = w.bounds.top;
+        if center < a.left + SIZE / 2
+            || center > a.right - SIZE / 2
+            || edge < a.top + SEAT
+            || edge > a.bottom - FEET + SEAT
+            || !Self::visible(windows, i, center)
+        {
+            return false;
+        }
+        self.x = (center - SIZE / 2) as f64;
+        self.y = (edge - if self.action == Special { FEET } else { SEAT }).max(a.top) as f64;
+        true
     }
     pub fn tick(&mut self, dt: f64, a: Area, windows: &[Surface]) {
         self.age += dt;
-        let floor = (a.bottom - FEET) as f64;
+        if let Some(perch) = self.seat {
+            if self.action == Special && self.age >= 3. {
+                self.enter(Sit)
+            }
+            if !self.follow(a, windows, perch) {
+                self.launch((0., 0.), flight::Goal::Any);
+                return;
+            }
+            self.perched_for += dt;
+            if self.roaming && self.action == Sit {
+                if self.perched_for >= 19. {
+                    self.jump(a, windows)
+                } else if self.perched_for >= self.next_trick {
+                    self.special(a)
+                }
+            }
+            return;
+        }
         match self.action {
             Drag => {}
-            Fall => {
-                let start = self.y + SEAT as f64;
-                self.vy = (self.vy + 1800. * dt).min(1450.);
-                self.y += self.vy * dt;
-                let x = self.pos().0 + SIZE / 2;
-                let landing = windows
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, w)| {
-                        let line = w.bounds.top as f64;
-                        line >= start
-                            && line <= self.y + SEAT as f64
-                            && line <= floor + SEAT as f64
-                            && Self::visible(windows, *index, x)
-                    })
-                    .min_by_key(|(_, w)| w.bounds.top);
-                if let Some((_, w)) = landing {
-                    self.enter(Sit);
-                    self.seat = Some((w.id, x - w.bounds.left));
-                    self.y = (w.bounds.top - SEAT) as f64
-                } else if self.y >= floor {
-                    self.ground(a)
-                }
-            }
-            Sit => {
-                if let Some((id, dx)) = self.seat {
-                    if let Some((i, w)) = windows.iter().enumerate().find(|(_, w)| w.id == id) {
-                        let x = w.bounds.left + dx;
-                        let top = w.bounds.top - SEAT;
-                        if x >= a.left + SIZE / 2
-                            && x <= a.right - SIZE / 2
-                            && top >= a.top
-                            && top <= a.bottom - FEET
-                            && Self::visible(windows, i, x)
-                        {
-                            self.x = (x - SIZE / 2) as f64;
-                            self.y = top as f64;
-                            return;
+            Fall => self.fly(dt, a, windows),
+            Idle | Special | Walk => {
+                self.y = (a.bottom - FEET) as f64;
+                match self.action {
+                    Idle if self.roaming && self.age >= 6. => {
+                        if !self.try_window(a, windows) {
+                            self.walks = self.walks.wrapping_add(1);
+                            if self.walks.is_multiple_of(3) {
+                                self.special(a)
+                            } else {
+                                self.enter(Walk)
+                            }
                         }
                     }
-                }
-                self.enter(Fall)
-            }
-            Idle | Special | Walk => {
-                self.y = floor;
-                match self.action {
-                    Idle if self.age >= 6. => self.enter(Walk),
                     Special if self.age >= 3. => self.enter(Idle),
                     Walk => {
                         self.x += if self.right { 90. * dt } else { -90. * dt };
@@ -186,6 +223,7 @@ impl Pet {
                     _ => {}
                 }
             }
+            Sit => self.ground(a),
         }
         self.constrain(a)
     }

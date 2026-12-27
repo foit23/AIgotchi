@@ -2,6 +2,8 @@
 
 #[cfg(windows)]
 mod desktop;
+#[cfg(windows)]
+mod settings;
 
 #[cfg(windows)]
 fn main() {
